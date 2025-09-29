@@ -1,0 +1,180 @@
+name: build-and-deploy
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'stack-k8s-develop' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'stack-k8s/demo-app' }}
+  HELM_RELEASE: ${{ vars.HELM_RELEASE || 'demo' }}
+  HELM_NAMESPACE: ${{ vars.HELM_NAMESPACE || 'demo' }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image-ref: ${{ steps.img.outputs.IMAGE_REF }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Debug GitHub context
+        run: |
+          echo "repository=${{ github.repository }}"
+          echo "ref=${{ github.ref }}"
+          echo "ref_name=${{ github.ref_name }}"
+          echo "event_name=${{ github.event_name }}"
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Derive ECR registry
+        run: echo "ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}" >> $GITHUB_ENV
+
+      - name: Set image tags
+        id: meta
+        run: |
+          SHA_TAG="sha-${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            IMG_TAG="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_REF_NAME}" = "main" ]; then
+            IMG_TAG="${SHA_TAG}"
+          else
+            IMG_TAG="${SHA_TAG}"
+          fi
+          echo "IMG_TAG=$IMG_TAG" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & Push image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.IMG_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Push 'latest' (main only)
+        if: ${{ github.ref_name == 'main' }}
+        run: |
+          docker pull $ECR_REGISTRY/$ECR_REPOSITORY:${{ steps.meta.outputs.IMG_TAG }}
+          docker tag  $ECR_REGISTRY/$ECR_REPOSITORY:${{ steps.meta.outputs.IMG_TAG }} \
+                      $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Export image ref
+        id: img
+        run: |
+          echo "IMAGE_REF=$ECR_REGISTRY/$ECR_REPOSITORY:${{ steps.meta.outputs.IMG_TAG }}" >> $GITHUB_OUTPUT
+
+  deploy:
+    needs: [ build-and-push ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.30.0"
+
+      - name: Configure kubeconfig
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+          kubectl cluster-info
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v3.14.4"
+      - name: Configure kubeconfig
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+          kubectl cluster-info
+
+      - name: Who am I?
+        run: |
+          aws sts get-caller-identity
+          aws eks describe-cluster --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION" --query 'cluster.status'
+
+      - name: k8s whoami
+        run: |
+          kubectl auth can-i get pods -A
+
+      - name: Helm upgrade
+        env:
+          IMAGE_REF: ${{ needs.build-and-push.outputs.image-ref }}
+        run: |
+          REPO="${IMAGE_REF%:*}"
+          TAG="${IMAGE_REF##*:}"
+
+          helm upgrade --install "$HELM_RELEASE" helm/ \
+            -n "$HELM_NAMESPACE" --create-namespace \
+            --set image.repository="$REPO" \
+            --set image.tag="$TAG" \
+            --set service.targetPort=8080 \
+            --set livenessProbe.httpGet.path="/healthz" \
+            --set livenessProbe.httpGet.port=8080 \
+            --set readinessProbe.httpGet.path="/readyz" \
+            --set readinessProbe.httpGet.port=8080 \
+            --set ingress.enabled=true
+
+          kubectl -n "$HELM_NAMESPACE" rollout status deploy/${HELM_RELEASE}-demo --timeout=180s
+          kubectl -n "$HELM_NAMESPACE" get deploy,svc,ingress -o wide
+
+      - name: Restore EKS publicAccessCidrs (idempotent)
+        if: always() && steps.widen.outcome == 'success'
+        shell: bash
+        run: |
+            set -euo pipefail
+            ORIG='${{ steps.widen.outputs.ORIG_CIDRS }}'
+            if [ -z "$ORIG" ] || [ "$ORIG" = "null" ]; then
+            echo "No original CIDRs captured; skipping restore."
+            exit 0
+            fi
+
+            CURR=$(aws eks describe-cluster --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION" \
+                    --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output json | tr -d '\n ')
+            ORIG=$(echo -n "$ORIG" | tr -d '\n ')
+
+            if [ "$CURR" != "$ORIG" ]; then
+            aws eks update-cluster-config --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION" \
+                --resources-vpc-config "endpointPublicAccess=true,publicAccessCidrs=$ORIG"
+            echo "Restored to $ORIG"
+            else
+            echo "Already at desired ($CURR); nothing to do."
+            fi
+            
+      - name: Show ALB hostname
+        run: |
+          HOST=$(kubectl -n "$HELM_NAMESPACE" get ingress -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}')
+          echo "ALB: http://$HOST"

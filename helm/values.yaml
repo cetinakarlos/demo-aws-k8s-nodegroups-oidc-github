@@ -1,0 +1,73 @@
+replicaCount: 2
+
+image:
+  # Cambia esto a tu repo ECR (te muestro comando más abajo)
+  repository: 111111222222.dkr.ecr.us-east-1.amazonaws.com/stack-k8s/demo-app
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+
+podAnnotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  capabilities:
+    drop: ["ALL"]
+
+livenessProbe:
+  httpGet: { path: /healthz, port: 8080 }
+  initialDelaySeconds: 10
+  periodSeconds: 10
+
+readinessProbe:
+  httpGet: { path: /readyz, port: 8080 }
+  initialDelaySeconds: 5
+  periodSeconds: 5
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 60
+  # targetMemoryUtilizationPercentage: 70
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+service:
+  type: ClusterIP        # <-- antes era LoadBalancer
+  port: 80
+  targetPort: 8080
+  annotations: {}
+
+ingress:
+  enabled: false          # lo encendemos en el upgrade (o pon true aquí)
+  hosts:
+    - host: ""            # ej: demo.tu-dominio.com (o déjalo vacío si usarás solo el DNS del ALB)
+      paths:
+        - path: /
+          pathType: Prefix
+  # Si tienes ACM en us-east-1, pégalo aquí para HTTPS:
+  certificateArn: ""      # ej: arn:aws:acm:us-east-1:4196...:certificate/xxxx
+
+  annotations: {}         # puedes sobreescribir/añadir aquí si quieres

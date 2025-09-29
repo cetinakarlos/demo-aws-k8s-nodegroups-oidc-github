@@ -1,0 +1,12 @@
+{
+"applicationName": "${PROJECT_NAME}-cd-app",
+"deploymentGroupName": "${PROJECT_NAME}-dg-${ENV}",
+"revision": {
+"revisionType": "S3",
+"s3Location": {
+"bucket": "${HELM_BUCKET}",
+"key": "index.yaml",
+"bundleType": "YAML"
+}
+}
+}

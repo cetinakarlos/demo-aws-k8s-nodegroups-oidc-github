@@ -1,0 +1,49 @@
+# --- Terraform ---
+**/.terraform/*
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.*
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# tfvars sensibles
+*.tfvars
+*.tfvars.json
+
+# Backend configs locales
+backend.hcl
+
+# --- AWS / Credenciales ---
+.aws/
+*.pem
+*.key
+
+# --- Helm ---
+helm/**/charts/
+helm/**/tmp/
+helm/**/dist/
+*.tgz
+
+# --- CodeBuild/CI ---
+ci/*.log
+ci/*.tmp
+!ci/buildspec.yml
+
+# --- Archivos de salida ---
+*.zip
+*.tar.gz
+*.swp
+*.swo
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# --- Diagramas ---
+docs/diagrams/*.png

@@ -1,0 +1,9 @@
+version: 0.0
+Resources:
+- myApp:
+Type: Kubernetes
+Properties:
+ClusterName: ${CLUSTER_NAME}
+Namespace: default
+# Helm se ejecuta en buildspec post_build; aquí dejamos placeholder para hooks si usas Blue/Green.
+Hooks: {}
